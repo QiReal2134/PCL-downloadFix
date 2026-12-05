@@ -123,6 +123,23 @@ function Read-AssemblyWithResolver([string]$Path, $Resolver) {
     return [Mono.Cecil.AssemblyDefinition]::ReadAssembly($Path, $rp)
 }
 
+# ---------- 0. 2.99.1.0+：开发者密钥门槛：让 HasDeveloperKey 恒为 True ----------
+function Patch-DeveloperKey($Asm) {
+    $t = Get-TypeDef $Asm 'PCL.ModSecret'
+    $m = Get-MethodDef $t 'get_HasDeveloperKey' 0
+    $body = $m.Body
+    if ($null -eq $body) { throw 'get_HasDeveloperKey：方法没有 IL 体' }
+
+    $body.ExceptionHandlers.Clear()
+    $body.Variables.Clear()
+    $body.Instructions.Clear()
+    $body.Instructions.Add((New-I ([Mono.Cecil.Cil.OpCodes]::Ldc_I4_1)))
+    $body.Instructions.Add((New-I ([Mono.Cecil.Cil.OpCodes]::Ret)))
+    $body.InitLocals = $false
+    $body.MaxStackSize = 1
+    Write-Host '  [OK] ModSecret.get_HasDeveloperKey -> 恒为 True（绕过开发者密钥门槛）'
+}
+
 # ---------- 1. 下载页“原版游戏”：把被常量折叠掉的假 LoaderTask 换回 DlClientListLoader ----------
 function Patch-LoaderInit($Asm) {
     $t = Get-TypeDef $Asm 'PCL.PageDownloadInstall'
@@ -160,6 +177,20 @@ function Patch-DownloadLeft($Asm) {
     $t = Get-TypeDef $Asm 'PCL.PageDownloadLeft'
     $m = Get-MethodDef $t '.ctor' 0
     $ins = $m.Body.Instructions
+
+    $hasHide = $false
+    for ($i = 2; $i -lt $ins.Count; $i++) {
+        $call = $ins[$i].Operand
+        $get = $ins[$i - 2].Operand
+        if ($ins[$i].OpCode -eq [Mono.Cecil.Cil.OpCodes]::Callvirt -and
+            $call -is [Mono.Cecil.MethodReference] -and $call.Name -eq 'set_Visibility' -and
+            $ins[$i - 1].OpCode -eq [Mono.Cecil.Cil.OpCodes]::Ldc_I4_2 -and
+            $get -is [Mono.Cecil.MethodReference] -and $get.Name -eq 'get_ItemInstall') { $hasHide = $true; break }
+    }
+    if (-not $hasHide) {
+        Write-Host '  [--] 当前版本没有隐藏“原版游戏”入口，跳过该项'
+        return
+    }
 
     function Set-DownloadItemVisible([string]$Getter) {
         for ($i = 2; $i -lt $ins.Count; $i++) {
@@ -536,16 +567,28 @@ Write-Host ("检测到：{0}（BuildType={1}, VersionCode={2}）" -f $build.Vers
 if ($build.Kind -eq '未知版本') {
     Write-Host '  [警告] 未识别的 BuildType，将按相同限制点尝试打补丁。' -ForegroundColor Yellow
 } else {
-    Write-Host ("  [OK] 分支：{0}，下载限制点与正式版一致，继续打补丁" -f $build.Kind)
+    Write-Host ("  [OK] 分支：{0}" -f $build.Kind)
+}
+
+$modSecret = $asm.MainModule.GetType('PCL.ModSecret')
+$devKeyGetter = $null
+if ($modSecret) {
+    $ms = @($modSecret.Methods | Where-Object { $_.Name -eq 'get_HasDeveloperKey' -and $_.Parameters.Count -eq 0 })
+    if ($ms.Count -eq 1) { $devKeyGetter = $ms[0] }
 }
 
 Write-Host '开始打补丁：'
-Patch-DownloadLeft $asm
-Patch-LoaderInit $asm
-Patch-LoadInstanceFinished $asm
-Patch-ResourceDetail $asm
-Patch-ModpackInstallFile $asm
-Patch-ModpackInstallDialog $asm
+if ($devKeyGetter) {
+    Write-Host '  [INFO] 检测到开发者密钥门槛（2.99.1.0+），只解除 HasDeveloperKey 即可恢复下载'
+    Patch-DeveloperKey $asm
+} else {
+    Patch-DownloadLeft $asm
+    Patch-LoaderInit $asm
+    Patch-LoadInstanceFinished $asm
+    Patch-ResourceDetail $asm
+    Patch-ModpackInstallFile $asm
+    Patch-ModpackInstallDialog $asm
+}
 
 $asm.Write($OutputExe)
 $asm.Dispose()
@@ -561,7 +604,34 @@ function Check($Condition, [string]$Message) {
     if (-not $Condition) { $script:checkErrors.Add($Message) }
 }
 
-$dl = Get-MethodDef (Get-TypeDef $v 'PCL.PageDownloadLeft') '.ctor' 0
+$devKeyOut = $null
+$msOut = $v.MainModule.GetType('PCL.ModSecret')
+if ($msOut) {
+    $msOutMethods = @($msOut.Methods | Where-Object { $_.Name -eq 'get_HasDeveloperKey' -and $_.Parameters.Count -eq 0 })
+    if ($msOutMethods.Count -eq 1) { $devKeyOut = $msOutMethods[0] }
+}
+
+if ($devKeyOut) {
+    $gk = $devKeyOut
+    $gkOk = ($gk.Body.Instructions.Count -eq 2 -and
+        $gk.Body.Instructions[0].OpCode -eq [Mono.Cecil.Cil.OpCodes]::Ldc_I4_1 -and
+        $gk.Body.Instructions[1].OpCode -eq [Mono.Cecil.Cil.OpCodes]::Ret -and
+        $gk.Body.ExceptionHandlers.Count -eq 0)
+    Check -Condition $gkOk -Message 'HasDeveloperKey 未改为恒 True'
+
+    $li = Get-MethodDef (Get-TypeDef $v 'PCL.PageDownloadInstall') 'LoaderInit' 0
+    Check -Condition ($li.Body.Instructions | Where-Object { $_.OpCode -eq [Mono.Cecil.Cil.OpCodes]::Ldsfld -and $_.Operand -is [Mono.Cecil.FieldReference] -and $_.Operand.Name -eq 'DlClientListLoader' }) -Message 'LoaderInit 缺少正常下载分支'
+    $mi0 = Get-MethodDef (Get-TypeDef $v 'PCL.ModModpack') 'ModpackInstall' 0
+    Check -Condition ($mi0.Body.Instructions | Where-Object { $_.OpCode -eq [Mono.Cecil.Cil.OpCodes]::Call -and $_.Operand -is [Mono.Cecil.MethodReference] -and $_.Operand.Name -eq 'SelectFile' }) -Message 'ModpackInstall(0) 缺少 SelectFile'
+    Check -Condition ($mi0.Body.Instructions | Where-Object { $_.OpCode -eq [Mono.Cecil.Cil.OpCodes]::Call -and $_.Operand -is [Mono.Cecil.MethodReference] -and $_.Operand.Name -eq 'RunInThread' }) -Message 'ModpackInstall(0) 缺少 RunInThread'
+    $mi3 = Get-MethodDef (Get-TypeDef $v 'PCL.ModModpack') 'ModpackInstall' 3
+    Check -Condition ($mi3.Body.Instructions | Where-Object { $_.OpCode -eq [Mono.Cecil.Cil.OpCodes]::Switch }) -Message 'ModpackInstall(3) 缺少 switch'
+    $rd = Get-MethodDef (Get-TypeDef $v 'PCL.PageDownloadResourceDetail') 'InitializeStackResourceVersions' 1
+    $rdNewobjs = @($rd.Body.Instructions | Where-Object { $_.OpCode -eq [Mono.Cecil.Cil.OpCodes]::Newobj -and $_.Operand -is [Mono.Cecil.MethodReference] } | ForEach-Object { $_.Operand })
+    Check -Condition ($rdNewobjs | Where-Object { $_.DeclaringType -and $_.DeclaringType.FullName -eq 'PCL.MyListItem/ClickEventHandler' }) -Message '资源详情缺少 MyListItem 点击回调'
+    Check -Condition ($rdNewobjs | Where-Object { $_.DeclaringType -and $_.DeclaringType.FullName -eq 'PCL.MyIconButton/ClickEventHandler' }) -Message '资源详情缺少 MyIconButton 保存回调'
+} else {
+    $dl = Get-MethodDef (Get-TypeDef $v 'PCL.PageDownloadLeft') '.ctor' 0
 $dlIns = $dl.Body.Instructions
 $installVisibleOk = $false
 $labVisibleOk = $false
@@ -628,6 +698,7 @@ Check -Condition (-not ($mi0.Body.Instructions | Where-Object { $_.OpCode -eq [M
 Check -Condition ($mi0.Body.Instructions | Where-Object { $_.OpCode -eq [Mono.Cecil.Cil.OpCodes]::Call -and $_.Operand -is [Mono.Cecil.MethodReference] -and $_.Operand.Name -eq 'SelectFile' }) -Message 'ModpackInstall(0) 缺少 SelectFile'
 Check -Condition ($mi0.Body.Instructions | Where-Object { $_.OpCode -eq [Mono.Cecil.Cil.OpCodes]::Call -and $_.Operand -is [Mono.Cecil.MethodReference] -and $_.Operand.Name -eq 'RunInThread' }) -Message 'ModpackInstall(0) 缺少 RunInThread'
 Check -Condition ($mi0.Body.Instructions | Where-Object { $_.OpCode -eq [Mono.Cecil.Cil.OpCodes]::Stfld -and $_.Operand -is [Mono.Cecil.FieldReference] -and $_.Operand.Name -eq '$VB$Local_File' }) -Message 'ModpackInstall(0) 缺少闭包字段写入'
+}
 
 $v.Dispose()
 
